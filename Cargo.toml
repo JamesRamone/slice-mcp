@@ -1,0 +1,20 @@
+[package]
+name = "slice-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Single-binary Rust MCP server and CLI for headless 3D-print slicing, G-code toolpath diagnostics, and layer PNG visualization"
+license = "MIT"
+readme = "README.md"
+keywords = ["prusaslicer", "orcaslicer", "gcode", "mcp", "3d-printing"]
+categories = ["command-line-utilities", "development-tools", "graphics"]
+
+[dependencies]
+png = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
