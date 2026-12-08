@@ -5,8 +5,10 @@ edition = "2021"
 description = "Single-binary Rust MCP server and CLI for headless 3D-print slicing, G-code toolpath diagnostics, and layer PNG visualization"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/JamesRamone/slice-mcp"
 keywords = ["prusaslicer", "orcaslicer", "gcode", "mcp", "3d-printing"]
 categories = ["command-line-utilities", "development-tools", "graphics"]
+exclude = ["evals/", ".github/"]
 
 [dependencies]
 crc32fast = "1"
