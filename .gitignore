@@ -2,3 +2,4 @@
 **/*.rs.bk
 *.gcode
 *.png
+evals/results/

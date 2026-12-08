@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -94,6 +95,7 @@ pub struct Segment {
     pub y1: f32,
     pub width: f32,
     pub feature: FeatureType,
+    pub floating: bool,
 }
 
 #[allow(dead_code)]
@@ -116,10 +118,11 @@ pub struct LayerData {
     pub seams: Vec<(f32, f32)>,
     pub feature_len_mm: [f64; NUM_FEATURES],
     pub total_extrude_len_mm: f64,
-    #[allow(dead_code)]
     pub total_travel_mm: f64,
     pub extruded_area_mm2: f64,
     pub max_bridge_seg_mm: f64,
+    pub estimated_time_secs: f64,
+    pub floating_mm: f64,
     pub min_x: f32,
     pub max_x: f32,
     pub min_y: f32,
@@ -140,6 +143,8 @@ impl LayerData {
             total_travel_mm: 0.0,
             extruded_area_mm2: 0.0,
             max_bridge_seg_mm: 0.0,
+            estimated_time_secs: 0.0,
+            floating_mm: 0.0,
             min_x: f32::INFINITY,
             max_x: f32::NEG_INFINITY,
             min_y: f32::INFINITY,
@@ -194,6 +199,10 @@ pub struct ParsedGcode {
     pub worst_overhang_layer: Option<(usize, f32, f64)>, // (1-based idx, z, mm)
     pub worst_bridge_layer: Option<(usize, f32, f64, f64)>, // (idx, z, total_mm, max_seg_mm)
     pub worst_support_layer: Option<(usize, f32, f64)>,  // (idx, z, mm)
+    pub worst_floating_layer: Option<(usize, f32, f64)>, // (idx, z, mm)
+    pub min_layer_time: Option<(usize, f32, f64)>,       // (idx, z, secs)
+    pub peak_flow_mm3_s: f64,
+    pub p99_flow_mm3_s: f64,
 }
 
 impl ParsedGcode {
@@ -217,9 +226,12 @@ impl ParsedGcode {
         let mut current_feature = FeatureType::Other;
         let mut current_width: f32 = 0.45;
         let mut current_height: f32 = 0.20;
+        let mut current_feed_mm_min: f64 = 1800.0;
         let mut pending_layer_change = false;
         let mut in_extrusion_run = false;
         let mut last_extrude_feature = FeatureType::Other;
+        let mut flow_samples: Vec<f64> = Vec::new();
+        let mut peak_flow_mm3_s: f64 = 0.0;
 
         for line_res in reader.lines() {
             let line = line_res.map_err(|e| format!("Error reading G-code: {e}"))?;
@@ -325,6 +337,13 @@ impl ParsedGcode {
                                     }
                                 }
                             }
+                            b'F' => {
+                                if let Ok(v) = tok[1..].parse::<f64>() {
+                                    if v > 0.0 {
+                                        current_feed_mm_min = v;
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -333,9 +352,13 @@ impl ParsedGcode {
                     let dx = nx - x;
                     let dy = ny - y;
                     let dist = (dx * dx + dy * dy).sqrt();
+                    let speed_mm_s = (current_feed_mm_min / 60.0).max(0.1);
 
                     // Only record moves once we are inside at least one layer (skip purge line before L1)
                     if let Some(layer) = layers.last_mut() {
+                        if dist > 1e-4 {
+                            layer.estimated_time_secs += (dist as f64) / speed_mm_s;
+                        }
                         if is_extruding && dist > 1e-4 {
                             // Detect external perimeter seam start
                             if matches!(
@@ -357,6 +380,7 @@ impl ParsedGcode {
                                 y1: ny,
                                 width: current_width,
                                 feature: current_feature,
+                                floating: false,
                             };
                             let d64 = dist as f64;
                             layer.feature_len_mm[current_feature as usize] += d64;
@@ -366,6 +390,15 @@ impl ParsedGcode {
                                 && d64 > layer.max_bridge_seg_mm
                             {
                                 layer.max_bridge_seg_mm = d64;
+                            }
+
+                            let flow =
+                                (current_width as f64) * (current_height as f64) * speed_mm_s;
+                            if flow > 0.0 {
+                                flow_samples.push(flow);
+                                if flow > peak_flow_mm3_s {
+                                    peak_flow_mm3_s = flow;
+                                }
                             }
 
                             if current_feature.is_part_geometry() {
@@ -401,6 +434,63 @@ impl ParsedGcode {
             l.index = i + 1;
         }
 
+        // Floating/unanchored perimeter check: rasterize layer i-1 onto a 0.5mm grid
+        let mut worst_floating_layer: Option<(usize, f32, f64)> = None;
+        for i in 1..layers.len() {
+            let mut occ: HashSet<(i32, i32)> = HashSet::new();
+            for seg in &layers[i - 1].extrusions {
+                let len = seg.len();
+                let steps = (len / 0.25).ceil().max(1.0) as usize;
+                for s in 0..=steps {
+                    let t = s as f32 / steps as f32;
+                    let px = seg.x0 + (seg.x1 - seg.x0) * t;
+                    let py = seg.y0 + (seg.y1 - seg.y0) * t;
+                    let gx = (px / 0.5).round() as i32;
+                    let gy = (py / 0.5).round() as i32;
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            occ.insert((gx + dx, gy + dy));
+                        }
+                    }
+                }
+            }
+
+            let mut floating_mm = 0.0f64;
+            for seg in &mut layers[i].extrusions {
+                if !matches!(
+                    seg.feature,
+                    FeatureType::ExternalPerimeter | FeatureType::Perimeter
+                ) {
+                    continue;
+                }
+                let len = seg.len();
+                if len <= 1e-4 {
+                    continue;
+                }
+                let steps = (len / 0.5).ceil().max(2.0) as usize;
+                let mut hits = 0usize;
+                for s in 0..=steps {
+                    let t = s as f32 / steps as f32;
+                    let px = seg.x0 + (seg.x1 - seg.x0) * t;
+                    let py = seg.y0 + (seg.y1 - seg.y0) * t;
+                    let gx = (px / 0.5).round() as i32;
+                    let gy = (py / 0.5).round() as i32;
+                    if occ.contains(&(gx, gy)) {
+                        hits += 1;
+                    }
+                }
+                if (hits as f64) / ((steps + 1) as f64) < 0.20 {
+                    seg.floating = true;
+                    floating_mm += len as f64;
+                }
+            }
+
+            layers[i].floating_mm = floating_mm;
+            if floating_mm > 0.5 && worst_floating_layer.is_none_or(|w| floating_mm > w.2) {
+                worst_floating_layer = Some((layers[i].index, layers[i].z, floating_mm));
+            }
+        }
+
         let mut feature_len_mm = [0.0; NUM_FEATURES];
         let mut total_extrude_len_mm = 0.0;
         let mut total_travel_mm = 0.0;
@@ -414,6 +504,8 @@ impl ParsedGcode {
         let mut worst_overhang: Option<(usize, f32, f64)> = None;
         let mut worst_bridge: Option<(usize, f32, f64, f64)> = None;
         let mut worst_support: Option<(usize, f32, f64)> = None;
+        let mut min_layer_time: Option<(usize, f32, f64)> = None;
+        let multi_layer = layers.len() > 1;
 
         for l in &layers {
             for f in 0..NUM_FEATURES {
@@ -444,7 +536,22 @@ impl ParsedGcode {
             if su > 0.1 && worst_support.is_none_or(|w| su > w.2) {
                 worst_support = Some((l.index, l.z, su));
             }
+
+            if l.total_extrude_len_mm > 1.0 && (!multi_layer || l.index > 1) {
+                let lt = l.estimated_time_secs;
+                if lt > 0.0 && min_layer_time.is_none_or(|m| lt < m.2) {
+                    min_layer_time = Some((l.index, l.z, lt));
+                }
+            }
         }
+
+        let p99_flow_mm3_s = if flow_samples.is_empty() {
+            0.0
+        } else {
+            flow_samples.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((flow_samples.len() - 1) * 99) / 100;
+            flow_samples[idx]
+        };
 
         Ok(Self {
             layers,
@@ -461,6 +568,10 @@ impl ParsedGcode {
             worst_overhang_layer: worst_overhang,
             worst_bridge_layer: worst_bridge,
             worst_support_layer: worst_support,
+            worst_floating_layer,
+            min_layer_time,
+            peak_flow_mm3_s,
+            p99_flow_mm3_s,
         })
     }
 
@@ -576,6 +687,9 @@ impl ParsedGcode {
         ));
 
         let mut alerts = Vec::new();
+        if let Some((idx, z, mm)) = self.worst_floating_layer {
+            alerts.push(format!("FLOATING_EXTRUSION=L{idx} (Z={z:.2}mm, {mm:.1}mm)"));
+        }
         if let Some((idx, z, mm)) = self.worst_overhang_layer {
             alerts.push(format!("worst_overhang=L{idx} (Z={z:.2}mm, {mm:.1}mm)"));
         }
@@ -588,6 +702,17 @@ impl ParsedGcode {
             alerts.push(format!("worst_support=L{idx} (Z={z:.2}mm, {mm:.1}mm)"));
         }
         alerts.push(format!("seams={}", self.total_seams));
+        if let Some((idx, _z, lt)) = self.min_layer_time {
+            if lt < 5.0 {
+                alerts.push(format!("min_layer_t={lt:.1}s (L{idx})"));
+            }
+        }
+        if self.peak_flow_mm3_s > 0.1 {
+            alerts.push(format!(
+                "flow_p99={:.1}mm³/s (peak={:.1})",
+                self.p99_flow_mm3_s, self.peak_flow_mm3_s
+            ));
+        }
         if fh > 20.0 && l1_area > 0.0 && l1_area < 150.0 {
             alerts.push("LOW_BED_ADHESION (consider brim)".to_string());
         }
@@ -614,11 +739,11 @@ fn parse_comment(
     layers: &mut Vec<LayerData>,
 ) {
     let c = comment.trim();
-    if c == "LAYER_CHANGE" {
+    if c == "LAYER_CHANGE" || c == "CHANGE_LAYER" {
         *pending_layer_change = true;
         return;
     }
-    if let Some(rest) = c.strip_prefix("Z:") {
+    if let Some(rest) = c.strip_prefix("Z:").or_else(|| c.strip_prefix("Z_HEIGHT:")) {
         if let Ok(vz) = rest.trim().parse::<f32>() {
             *z = vz;
             if *pending_layer_change {
@@ -629,7 +754,10 @@ fn parse_comment(
         }
         return;
     }
-    if let Some(rest) = c.strip_prefix("HEIGHT:") {
+    if let Some(rest) = c
+        .strip_prefix("HEIGHT:")
+        .or_else(|| c.strip_prefix("LAYER_HEIGHT:"))
+    {
         if let Ok(vh) = rest.trim().parse::<f32>() {
             *current_height = vh;
             if let Some(last) = layers.last_mut() {
@@ -638,7 +766,10 @@ fn parse_comment(
         }
         return;
     }
-    if let Some(rest) = c.strip_prefix("WIDTH:") {
+    if let Some(rest) = c
+        .strip_prefix("WIDTH:")
+        .or_else(|| c.strip_prefix("LINE_WIDTH:"))
+    {
         if let Ok(vw) = rest.trim().parse::<f32>() {
             if vw > 0.05 && vw < 5.0 {
                 *current_width = vw;
@@ -646,30 +777,43 @@ fn parse_comment(
         }
         return;
     }
-    if let Some(rest) = c.strip_prefix("TYPE:") {
+    if let Some(rest) = c
+        .strip_prefix("TYPE:")
+        .or_else(|| c.strip_prefix("FEATURE:"))
+    {
         *current_feature = FeatureType::from_comment(rest);
         return;
     }
 
-    // Metadata key = value lines (PrusaSlicer / OrcaSlicer footer)
-    if let Some((k, v)) = c.split_once('=') {
+    // Metadata key = value or key : value lines (PrusaSlicer / OrcaSlicer / Bambu Studio)
+    for part in c.split(';') {
+        let item = part.trim();
+        let Some((k, v)) = item.split_once('=').or_else(|| item.split_once(':')) else {
+            continue;
+        };
         let key = k.trim();
         let val = v.trim();
         match key {
-            "estimated printing time (normal mode)" | "estimated printing time" => {
+            "estimated printing time (normal mode)"
+            | "estimated printing time"
+            | "total estimated time" => {
+                meta.estimated_time = Some(val.to_string());
+                meta.estimated_time_secs = parse_duration_secs(val);
+            }
+            "model printing time" if meta.estimated_time.is_none() => {
                 meta.estimated_time = Some(val.to_string());
                 meta.estimated_time_secs = parse_duration_secs(val);
             }
             "estimated first layer printing time (normal mode)" => {
                 meta.first_layer_time = Some(val.to_string());
             }
-            "filament used [mm]" => {
+            "filament used [mm]" | "total filament length [mm]" => {
                 meta.filament_mm = parse_first_f64(val);
             }
-            "filament used [cm3]" => {
+            "filament used [cm3]" | "total filament volume [cm^3]" => {
                 meta.filament_cm3 = parse_first_f64(val);
             }
-            "filament used [g]" | "total filament used [g]" => {
+            "filament used [g]" | "total filament used [g]" | "total filament weight [g]" => {
                 if let Some(g) = parse_first_f64(val) {
                     meta.filament_g = Some(g);
                 }
@@ -861,5 +1005,106 @@ G1 X0 Y10 E0.5
         assert_eq!(parse_duration_secs("25m 12s"), Some(1512));
         assert_eq!(parse_duration_secs("1d 2h 3m 4s"), Some(93784));
         assert_eq!(parse_duration_secs("invalid"), None);
+    }
+
+    #[test]
+    fn detects_floating_perimeter_cooling_hotspot_and_volumetric_flow() {
+        // Layer 1: square at (0..20, 0..20), slow (F600 = 10mm/s -> 8s)
+        // Layer 2: supported square at (0..20, 0..20) + floating island loop at (50..60, 50..60) + bridge at (70..80)
+        // Layer 3: tiny spire 2mm perimeter at F6000 (100mm/s -> < 0.1s)
+        let gcode = "\
+M83
+;LAYER_CHANGE
+;Z:0.2
+;HEIGHT:0.2
+;WIDTH:0.45
+;TYPE:External perimeter
+G0 X0 Y0 F600
+G1 X20 Y0 E0.8
+G1 X20 Y20 E0.8
+G1 X0 Y20 E0.8
+G1 X0 Y0 E0.8
+;LAYER_CHANGE
+;Z:10.0
+;HEIGHT:0.2
+;WIDTH:0.45
+;TYPE:External perimeter
+G0 X0 Y0 F1800
+G1 X20 Y0 E0.8
+G1 X20 Y20 E0.8
+G1 X0 Y20 E0.8
+G1 X0 Y0 E0.8
+; floating island far away from layer 1
+G0 X50 Y50
+G1 X60 Y50 E0.4
+G1 X60 Y60 E0.4
+G1 X50 Y60 E0.4
+G1 X50 Y50 E0.4
+; bridge is allowed without underlying support
+;TYPE:Bridge infill
+G0 X70 Y70
+G1 X80 Y70 E0.4
+;LAYER_CHANGE
+;Z:10.2
+;HEIGHT:0.2
+;WIDTH:0.45
+;TYPE:External perimeter
+G0 X5 Y5 F6000
+G1 X6.5 Y5 E0.05
+";
+        let parsed = ParsedGcode::parse_reader(Cursor::new(gcode)).unwrap();
+        assert_eq!(parsed.layers.len(), 3);
+
+        // Floating extrusion detected on layer 2 (~40mm island, NOT the 80mm supported base or 10mm bridge)
+        let (fl_idx, fl_z, fl_mm) = parsed.worst_floating_layer.expect("floating layer");
+        assert_eq!(fl_idx, 2);
+        assert!((fl_z - 10.0).abs() < 1e-4);
+        assert!((fl_mm - 40.0).abs() < 0.5, "got floating_mm={fl_mm}");
+
+        // Tiny spire on layer 3 (< 5s)
+        let (min_idx, _mz, min_t) = parsed.min_layer_time.expect("min layer time");
+        assert_eq!(min_idx, 3);
+        assert!(min_t < 5.0);
+
+        // Peak flow at F6000 (100mm/s) * 0.45mm * 0.2mm = 9.0 mm^3/s
+        assert!((parsed.peak_flow_mm3_s - 9.0).abs() < 0.05);
+
+        let summary = parsed.format_summary(Path::new("test.gcode"), None, None, &[]);
+        assert!(summary.contains("FLOATING_EXTRUSION=L2"));
+        assert!(summary.contains("min_layer_t="));
+        assert!(summary.contains("flow_p99="));
+    }
+
+    #[test]
+    fn parses_bambu_and_orca_dialect_comments() {
+        let gcode = "\
+; model printing time: 1m 10s; total estimated time: 2m 30s
+; total filament length [mm] : 500.0
+; total filament weight [g] : 1.50
+M83
+; CHANGE_LAYER
+; Z_HEIGHT: 0.2
+; LAYER_HEIGHT: 0.2
+; FEATURE: Outer wall
+; LINE_WIDTH: 0.42
+G0 X0 Y0 F3000
+G1 X10 Y0 E0.4
+; FEATURE: Inner wall
+G1 X10 Y10 E0.4
+";
+        let parsed = ParsedGcode::parse_reader(Cursor::new(gcode)).unwrap();
+        assert_eq!(parsed.layers.len(), 1);
+        assert!((parsed.layers[0].z - 0.2).abs() < 1e-4);
+        assert!(
+            (parsed.layers[0].feature_len_mm[FeatureType::ExternalPerimeter as usize] - 10.0).abs()
+                < 1e-3
+        );
+        assert!(
+            (parsed.layers[0].feature_len_mm[FeatureType::Perimeter as usize] - 10.0).abs() < 1e-3
+        );
+        assert_eq!(parsed.meta.estimated_time.as_deref(), Some("2m 30s"));
+        assert_eq!(parsed.meta.estimated_time_secs, Some(150));
+        assert!((parsed.meta.filament_mm.unwrap() - 500.0).abs() < 1e-6);
+        assert!((parsed.meta.filament_g.unwrap() - 1.50).abs() < 1e-6);
     }
 }

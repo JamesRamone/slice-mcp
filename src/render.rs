@@ -9,6 +9,7 @@ const TEXT_COLOR: [u8; 3] = [228, 232, 240];
 const MUTED_TEXT: [u8; 3] = [148, 158, 174];
 const TRAVEL_COLOR: [u8; 3] = [88, 98, 114];
 const SEAM_COLOR: [u8; 3] = [255, 255, 255];
+const FLOATING_COLOR: [u8; 3] = [255, 48, 200];
 
 pub struct Canvas {
     pub width: usize,
@@ -361,6 +362,32 @@ pub fn render_compare_sheet(items: &[(String, &ParsedGcode)]) -> Result<Vec<u8>,
     canvas.encode_png()
 }
 
+pub fn render_thumbnail_png(gcode: &ParsedGcode) -> Result<Vec<u8>, String> {
+    let w = 512usize;
+    let h = 384usize;
+    let pad = 8i32;
+    let mut canvas = Canvas::new(w, h, BG_COLOR);
+    let title = if gcode.layers.is_empty() {
+        "EMPTY MODEL".to_string()
+    } else {
+        format!(
+            "SLICE-MCP ({} LAYERS, Z={:.1}MM)",
+            gcode.layers.len(),
+            gcode.max_z
+        )
+    };
+    draw_xz_profile_panel(
+        &mut canvas,
+        pad,
+        pad,
+        w as i32 - pad * 2,
+        h as i32 - pad * 2,
+        gcode,
+        &title,
+    );
+    canvas.encode_png()
+}
+
 fn compute_global_xy_bounds(gcode: &ParsedGcode) -> (f32, f32, f32, f32) {
     if gcode.min_x.is_finite() && gcode.max_x.is_finite() {
         (gcode.min_x, gcode.max_x, gcode.min_y, gcode.max_y)
@@ -482,6 +509,17 @@ fn draw_layer_panel(
         }
     }
 
+    // Floating / unanchored perimeter highlights on top
+    for seg in &layer.extrusions {
+        if !seg.floating {
+            continue;
+        }
+        let (sx0, sy0) = to_px(seg.x0, seg.y0);
+        let (sx1, sy1) = to_px(seg.x1, seg.y1);
+        let rad = (seg.width * scale * 0.55).clamp(1.0, 5.0);
+        canvas.draw_capsule(sx0, sy0, sx1, sy1, rad, FLOATING_COLOR, 1.0, clip);
+    }
+
     // Seam markers
     if show_seams {
         for &(sx, sy) in &layer.seams {
@@ -557,7 +595,12 @@ fn draw_xz_profile_panel(
                 }
                 let sx0 = cx_px + (seg.x0 - cx_world) * scale;
                 let sx1 = cx_px + (seg.x1 - cx_world) * scale;
-                canvas.draw_capsule(sx0, sz, sx1, sz, rad, seg.feature.color_rgb(), 0.9, clip);
+                let col = if seg.floating {
+                    FLOATING_COLOR
+                } else {
+                    seg.feature.color_rgb()
+                };
+                canvas.draw_capsule(sx0, sz, sx1, sz, rad, col, 0.9, clip);
             }
         }
     }
@@ -704,5 +747,8 @@ G1 X20 Y10 E0.8
             render_compare_sheet(&[("FLAT".to_string(), &parsed), ("SIDE".to_string(), &parsed)])
                 .unwrap();
         assert_eq!(&sheet[..8], b"\x89PNG\r\n\x1a\n");
+
+        let thumb = render_thumbnail_png(&parsed).unwrap();
+        assert_eq!(&thumb[..8], b"\x89PNG\r\n\x1a\n");
     }
 }

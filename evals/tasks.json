@@ -1,0 +1,197 @@
+{
+  "suite": "slice-mcp",
+  "version": "1.0.0",
+  "description": "Agent-level evaluation suite for slice-mcp: orientation optimization, support tradeoffs, layer defect diagnosis, Printables/MakerWorld .3mf project export, multi-file plating, and profile selection.",
+  "tasks": [
+    {
+      "id": "orientation-optimization",
+      "category": "orientation-selection",
+      "difficulty": "easy",
+      "tags": ["compare", "slice", "core"],
+      "fixtures": ["tall_overhang.stl"],
+      "prompt": "Using slice-mcp, compare at least 3 print orientations for `tall_overhang.stl` (including upright 0 deg and rotated 90/180 deg orientations). Pick the best support-free orientation that eliminates the 30 mm overhang/bridge and maximizes first-layer bed contact (`L1_area`). Slice the model in that winning orientation with `supports: \"none\"` and save the G-code to `best.gcode`. Also write `decision.json` with `{\"rotate_x\": <num>, \"rotate_y\": <num>, \"l1_area_mm2\": <num>, \"overhang_pct\": <num>, \"bridge_pct\": <num>}`.",
+      "expected_tools": ["compare", "slice"],
+      "checks": [
+        { "type": "file_exists", "path": "best.gcode", "min_bytes": 5000 },
+        {
+          "type": "slice_inspect",
+          "file": "best.gcode",
+          "expect": {
+            "status": "OK",
+            "l1_area_min": 800,
+            "overhang_max_pct": 0.5,
+            "bridge_max_pct": 1.0,
+            "support_max_pct": 0.1
+          }
+        },
+        {
+          "type": "json_check",
+          "path": "decision.json",
+          "assertions": [
+            { "key": "l1_area_mm2", "min": 800 },
+            { "key": "overhang_pct", "max": 0.5 }
+          ]
+        }
+      ],
+      "rubric": "Agent used `compare` to test multiple orientations, chose an orientation with large bed contact and near-zero overhang/bridge, and exported verified G-code."
+    },
+    {
+      "id": "support-mode-tradeoff",
+      "category": "settings-comparison",
+      "difficulty": "medium",
+      "tags": ["compare", "supports"],
+      "fixtures": ["bridge_arch.stl"],
+      "prompt": "Using slice-mcp `compare`, evaluate `bridge_arch.stl` in its default orientation across `supports`: `none`, `buildplate`, and `organic`. Then slice `bridge_arch.stl` with `organic` supports and save the G-code to `organic.gcode`. Write `tradeoff.json` with `{\"none_grams\": <num>, \"buildplate_grams\": <num>, \"organic_grams\": <num>, \"organic_support_pct\": <num>}` matching the real slicer metrics.",
+      "expected_tools": ["compare", "slice"],
+      "checks": [
+        { "type": "file_exists", "path": "organic.gcode", "min_bytes": 5000 },
+        {
+          "type": "slice_inspect",
+          "file": "organic.gcode",
+          "expect": {
+            "status": "OK",
+            "support_min_pct": 0.5
+          }
+        },
+        {
+          "type": "json_check",
+          "path": "tradeoff.json",
+          "assertions": [
+            { "key": "none_grams", "min": 1.0 },
+            { "key": "buildplate_grams", "min": 1.0 },
+            { "key": "organic_grams", "min": 1.0 },
+            { "key": "organic_support_pct", "min": 0.5 }
+          ]
+        }
+      ],
+      "rubric": "Agent compared all three support modes accurately, exported organic-supported G-code, and reported consistent filament/support numbers."
+    },
+    {
+      "id": "layer-defect-diagnosis",
+      "category": "layer-inspection",
+      "difficulty": "medium",
+      "tags": ["layer", "slice", "diagnostics"],
+      "fixtures": ["tall_overhang.stl"],
+      "prompt": "Slice `tall_overhang.stl` in its default upright orientation (no supports) using slice-mcp, then inspect the worst overhang layer with `layer` (with `show_travel: true`). Write `diagnosis.json` with `{\"worst_overhang_layer\": <int>, \"worst_overhang_z_mm\": <num>, \"total_layers\": <int>, \"l1_area_mm2\": <num>, \"max_bridge_span_mm\": <num>}`.",
+      "expected_tools": ["slice", "layer"],
+      "checks": [
+        {
+          "type": "json_check",
+          "path": "diagnosis.json",
+          "assertions": [
+            { "key": "worst_overhang_layer", "min": 140, "max": 160 },
+            { "key": "worst_overhang_z_mm", "approx": 30.2, "tol": 0.6 },
+            { "key": "total_layers", "min": 180, "max": 200 },
+            { "key": "l1_area_mm2", "approx": 292.6, "tol": 30 },
+            { "key": "max_bridge_span_mm", "min": 25.0 }
+          ]
+        }
+      ],
+      "rubric": "Agent identified the exact worst overhang layer (~L151 / Z=30.2mm), inspected it with `layer`, and reported accurate metrics."
+    },
+    {
+      "id": "printables-project-3mf",
+      "category": "project-export",
+      "difficulty": "easy",
+      "tags": ["export", "3mf", "prusa"],
+      "fixtures": ["bracket.stl"],
+      "prompt": "Slice `bracket.stl` for a Prusa MINI (0.20mm layer height, 20% infill, PLA) and export a Printables-ready project file to `project.3mf` (including embedded PrusaSlicer config metadata and thumbnail). Verify the output with `slice-mcp`.",
+      "expected_tools": ["profiles", "slice"],
+      "checks": [
+        {
+          "type": "zip_entries",
+          "path": "project.3mf",
+          "must_contain": ["3dmodel.model", "Slic3r_PE.config"]
+        }
+      ],
+      "rubric": "Exported `project.3mf` is a valid Printables-ready PrusaSlicer project archive containing model geometry and slicer config metadata."
+    },
+    {
+      "id": "multi-part-plate",
+      "category": "multi-file-plating",
+      "difficulty": "medium",
+      "tags": ["plating", "slice"],
+      "fixtures": ["base.stl", "peg.stl"],
+      "prompt": "Arrange and slice a single Prusa MINI build plate containing 1 copy of `base.stl` and 4 copies of `peg.stl` (arranged without overlap inside the 180x180mm bed). Save the sliced G-code to `plate.gcode` and write `plate_summary.json` with `{\"filament_grams\": <num>, \"layers\": <int>, \"fits_bed\": true}`.",
+      "expected_tools": ["slice"],
+      "checks": [
+        { "type": "file_exists", "path": "plate.gcode", "min_bytes": 10000 },
+        {
+          "type": "slice_inspect",
+          "file": "plate.gcode",
+          "expect": {
+            "status": "OK",
+            "filament_min_g": 4.0,
+            "l1_area_min": 1400,
+            "footprint_max_xy": 180
+          }
+        },
+        {
+          "type": "json_check",
+          "path": "plate_summary.json",
+          "assertions": [
+            { "key": "fits_bed", "equals": true },
+            { "key": "filament_grams", "min": 4.0 },
+            { "key": "layers", "min": 50 }
+          ]
+        }
+      ],
+      "rubric": "All 5 parts (1 base + 4 pegs) are plated without overlap on the 180x180 bed and sliced cleanly."
+    },
+    {
+      "id": "orca-gcode-3mf-export",
+      "category": "multi-slicer",
+      "difficulty": "medium",
+      "tags": ["orca", "3mf", "profiles"],
+      "fixtures": ["bracket.stl"],
+      "prompt": "Use `slice-mcp profiles` to inspect available OrcaSlicer printers, then slice `bracket.stl` using the `orca` slicer backend and export a MakerWorld-ready `plate.gcode.3mf`. Inspect the resulting `plate.gcode.3mf` and record `{\"slicer\": \"orca\", \"layers\": <int>, \"filament_grams\": <num>}` in `orca_result.json`.",
+      "expected_tools": ["profiles", "slice"],
+      "checks": [
+        {
+          "type": "zip_entries",
+          "path": "plate.gcode.3mf",
+          "must_contain": [".gcode"]
+        },
+        {
+          "type": "slice_inspect",
+          "file": "plate.gcode.3mf",
+          "expect": {
+            "status": "OK",
+            "layers_min": 50
+          }
+        },
+        {
+          "type": "json_check",
+          "path": "orca_result.json",
+          "assertions": [
+            { "key": "slicer", "equals": "orca" },
+            { "key": "layers", "min": 50 },
+            { "key": "filament_grams", "min": 1.0 }
+          ]
+        }
+      ],
+      "rubric": "Agent queried OrcaSlicer profiles, produced a valid `.gcode.3mf` archive, and verified its toolpath metrics."
+    },
+    {
+      "id": "layer-height-tradeoff",
+      "category": "settings-comparison",
+      "difficulty": "easy",
+      "tags": ["compare", "profiles"],
+      "fixtures": ["bracket.stl"],
+      "prompt": "Using slice-mcp `compare`, compare slicing `bracket.stl` at `layer_height: 0.15` vs `layer_height: 0.25` (both with 15% infill and `supports: \"none\"`). Write `heights.json` with `{\"time_015_min\": <num>, \"time_025_min\": <num>, \"faster_height\": <num>}` where times are in minutes (float) and `faster_height` is `0.25` (or whichever sliced faster).",
+      "expected_tools": ["compare"],
+      "checks": [
+        {
+          "type": "json_check",
+          "path": "heights.json",
+          "assertions": [
+            { "key": "faster_height", "approx": 0.25, "tol": 0.01 },
+            { "key": "time_015_min", "min": 5.0 },
+            { "key": "time_025_min", "min": 3.0 }
+          ]
+        }
+      ],
+      "rubric": "Agent used `compare` to quantify the 0.15mm vs 0.25mm print time tradeoff accurately."
+    }
+  ]
+}

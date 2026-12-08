@@ -95,7 +95,7 @@ slice-mcp inspect [--out quad.png] <file.gcode|file.gcode.3mf>              # An
 ### Detection Order
 1. `SLICE_MCP_SLICER` environment variable (explicit command string, e.g. `/usr/bin/prusa-slicer` or `flatpak run ...`).
 2. **PrusaSlicer:** `prusa-slicer` / `prusaslicer` on `PATH` → Flatpak `com.prusa3d.PrusaSlicer` → macOS `/Applications/PrusaSlicer.app/Contents/MacOS/PrusaSlicer`.
-3. **OrcaSlicer:** `orca-slicer` / `orcaslicer` on `PATH` → Flatpak `io.github.softfever.OrcaSlicer` → macOS `/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer`.
+3. **OrcaSlicer:** `orca-slicer` / `orcaslicer` on `PATH` → Flatpak `com.orcaslicer.OrcaSlicer` / `io.github.softfever.OrcaSlicer` → macOS `/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer` / Windows `C:\Program Files\OrcaSlicer\orca-slicer.exe`. *(Reads both OrcaSlicer 2.5+ binary `.opc` `ZCRO` vendor bundles and unpacked/user JSON presets natively in pure Rust.)*
 4. **Bambu Studio:** `bambu-studio` on `PATH` → Flatpak `com.bambulab.BambuStudio` → macOS `/Applications/BambuStudio.app/Contents/MacOS/BambuStudio`.
 
 ### PrusaSlicer Backend (`src/slicer/prusa.rs`)
@@ -119,7 +119,7 @@ Implemented in pure Rust using ZIP framing + `flate2` + `crc32fast` (no external
    - Runs `prusa-slicer --export-3mf` (producing oriented/arranged `3D/3dmodel.model` + `Metadata/Slic3r_PE_model.config`) AND `prusa-slicer --save <tmp.ini>` with the exact same profile + override flags.
    - Patches the `.3mf` ZIP to include:
      - `Metadata/Slic3r_PE.config` (from `--save`, formatted as PrusaSlicer project config)
-     - `Metadata/thumbnail.png` (if `thumbnail` is provided, or an auto-generated thumbnail from `slice-mcp` if requested)
+     - `Metadata/thumbnail.png` (from `thumbnail` if provided, or an auto-rendered X-Z preview PNG from `slice-mcp`)
      - Updates `_rels/.rels` / `[Content_Types].xml` when adding a thumbnail so PrusaSlicer and Printables display it cleanly.
 2. **OrcaSlicer / Bambu Studio MakerWorld-ready `.3mf`:**
    - Uses native `--export-3mf <out_3mf>` (with `--slice 0` when producing a sliced `.gcode.3mf` containing embedded toolpaths and plate previews).
