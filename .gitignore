@@ -2,4 +2,5 @@
 **/*.rs.bk
 *.gcode
 *.png
+!assets/*.png
 evals/results/

@@ -1,15 +1,22 @@
 # slice-mcp
 
-**A ~1 MB pure-Rust MCP server & CLI that gives AI agents headless 3D-print slicing, real print time/filament/support metrics, G-code toolpath diagnostics, Printables/MakerWorld project `.3mf` export, and CPU layer PNG renders — with zero GUI, Python, or Node.js dependencies.**
+**A ~1.1 MB pure-Rust MCP server & CLI that gives AI agents headless 3D-print slicing, real print time/filament/support metrics, G-code toolpath diagnostics, Printables/MakerWorld project `.3mf` export, and CPU layer PNG renders — with zero GUI, Python, or Node.js dependencies.**
 
-`slice-mcp` closes the gap between parametric CAD (`scad-mcp`, CadQuery, FreeCAD) and the physical printer by turning `.3mf` / `.stl` files into verified G-code and slicer project files with visual toolpath feedback.
+`slice-mcp` closes the gap between parametric CAD ([`scad-mcp`](https://github.com/JamesRamone/scad-mcp), CadQuery, FreeCAD) and the physical printer by turning `.3mf` / `.stl` files into verified G-code and slicer project files with visual toolpath feedback.
+
+<table>
+  <tr>
+    <td><img src="assets/hero_quad.png" alt="CPU-rendered 2x2 diagnostic quad PNG (Layer 1 / Mid / Worst Bridge / X-Z Profile)" width="100%" /></td>
+    <td><img src="assets/hero_layer.png" alt="Pure-Rust single-layer toolpath zoom showing perimeters, infill, seams, and travel moves" width="100%" /></td>
+  </tr>
+</table>
 
 ```text
-PROFILE: Original Prusa MINI & MINI+ Input Shaper | 0.20mm STRUCTURAL @MINIIS 0.4 | Generic PLA @MINIIS
-STATUS:  OK | layers=120 | time=25m 12s (L1=24s) | filament=4.80g (1.61m, $0.12) | 1617ms
-BED:     180x180x180 mm | footprint=84.7 x 8.7 x 24.0 mm | L1_area=171.7 mm²
-PATHS:   ext_perim=47.9% | perim=46.9% | infill=5.0% | overhang=0.0% | bridge=0.2% | support=0.0%
-ALERTS:  worst_bridge=L116 (Z=23.20mm, 93.0mm, max_span=7.1mm) | seams=120
+PROFILE: prusa | Original Prusa MINI & MINI+ Input Shaper | 0.20mm STRUCTURAL @MINIIS 0.4 | Generic PLA @MINIIS
+STATUS:  OK | layers=110 | time=31m 7s (L1=1m 41s) | filament=6.77g (2.27m, $0.17) | 1819ms
+BED:     180x180x180 mm | footprint=44.6 x 45.3 x 22.0 mm | L1_area=1533.2 mm²
+PATHS:   ext_perim=17.7% | perim=17.2% | infill=60.6% | overhang=0.0% | bridge=4.5% | support=0.0%
+ALERTS:  worst_bridge=L21 (Z=4.20mm, 2444.5mm, max_span=39.6mm) | seams=180 | flow_p99=10.8mm³/s (peak=15.0)
 ```
 
 ## Features
@@ -27,34 +34,99 @@ ALERTS:  worst_bridge=L116 (Z=23.20mm, 93.0mm, max_span=7.1mm) | seams=120
   - `layer`: `1024×768` single-layer zoom by layer index or `Z` height with optional travel overlay.
   - `compare`: Side-by-side X-Z profile contact sheet + comparison table across 2–6 orientations or support/infill settings.
 
-## MCP Tools
+## Prerequisites
 
-| Tool | Purpose |
-| --- | --- |
-| `profiles` | Lists detected slicer backends, installed printers (nozzle, bed dimensions, extruders), and compatible print/material profiles. |
-| `slice` | Headlessly slices a `.3mf`/`.stl` model, returning a ~100-token toolpath summary (time, grams, cost, overhangs, bridges, supports, alerts) plus a `1024×768` 2×2 diagnostic quad PNG. |
-| `layer` | Inspects a specific layer (by 1-based index or `Z` height in mm) with per-feature metrics and a `1024×768` single-layer PNG (optional travel overlay). |
-| `compare` | Slices 2–6 orientations or settings, returning a pipe-delimited comparison table plus a side-by-side X-Z profile contact sheet PNG. |
+- **Rust toolchain** (`cargo`, Rust 2021 edition) to build from source.
+- **One or more supported slicers** (native or Flatpak):
+  - **PrusaSlicer** (`prusa-slicer` / `com.prusa3d.PrusaSlicer`)
+  - **OrcaSlicer** (`orca-slicer` / `com.orcaslicer.OrcaSlicer` / `io.github.softfever.OrcaSlicer`, including 2.5+ `.opc` preset bundles)
+  - **Bambu Studio** (`bambu-studio` / `com.bambulab.BambuStudio`)
 
-## Build & Install
+## Quickstart & Installation
+
+### Option 1 — Prebuilt Binary (No Rust Required)
+
+Download the latest archive for Linux, macOS (Apple Silicon / Intel), or Windows from **GitHub Releases**, extract `slice-mcp` onto your `PATH`, and verify detected slicers:
 
 ```bash
-cargo build --release
-# or install to ~/.cargo/bin/slice-mcp
+slice-mcp profiles
+```
+
+### Option 2 — Build from Source with Cargo
+
+Install directly into Cargo's bin directory (`~/.cargo/bin/slice-mcp`):
+
+```bash
 cargo install --path .
 ```
 
+Or build a standalone release binary at `target/release/slice-mcp`:
+
+```bash
+cargo build --release
+```
+
+### Locating Slicers (`SLICE_MCP_SLICER`)
+
+By default, `slice-mcp` auto-detects installed slicers across `PATH`, Linux Flatpaks, macOS `.app` bundles, and Windows `Program Files` paths. To force a specific binary, set `SLICE_MCP_SLICER`:
+
+- **Linux:** `SLICE_MCP_SLICER=/usr/bin/prusa-slicer` (or `flatpak run com.prusa3d.PrusaSlicer` is auto-detected)
+- **macOS:** `SLICE_MCP_SLICER=/Applications/PrusaSlicer.app/Contents/MacOS/PrusaSlicer`
+- **Windows:** `SLICE_MCP_SLICER="C:\Program Files\Prusa3D\PrusaSlicer\prusa-slicer-console.exe"`
+
 ## MCP Client Configuration
+
+Add `slice-mcp` to your MCP client configuration (Claude Code, Claude Desktop, Cursor, VS Code, or any stdio MCP client):
+
+```json
+{
+  "mcpServers": {
+    "slice-mcp": {
+      "command": "slice-mcp",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+If `slice-mcp` or your preferred slicer is not on your client's default `PATH`, provide explicit paths:
 
 ```json
 {
   "mcpServers": {
     "slice-mcp": {
       "command": "/path/to/slice-mcp",
-      "args": ["mcp"]
+      "args": ["mcp"],
+      "env": {
+        "SLICE_MCP_SLICER": "/path/to/prusa-slicer"
+      }
     }
   }
 }
+```
+
+## MCP Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `profiles` | Lists detected slicer backends, installed printers (nozzle, bed dimensions, extruders), and compatible print/material profiles. |
+| `slice` | Headlessly slices a `.3mf`/`.stl` model (or multi-file plate), returning a ~100-token toolpath summary (time, grams, cost, overhangs, bridges, supports, alerts) plus a `1024×768` 2×2 diagnostic quad PNG. |
+| `layer` | Inspects a specific layer (by 1-based index or `Z` height in mm) from `.gcode`, `.gcode.3mf`, or a model, with per-feature metrics and a `1024×768` single-layer PNG (optional travel overlay). |
+| `compare` | Slices 2–6 orientations or settings, returning a pipe-delimited comparison table plus a side-by-side X-Z profile contact sheet PNG. |
+
+Example `slice` and `layer` text output:
+
+```text
+PROFILE: prusa | Original Prusa MINI & MINI+ Input Shaper | 0.20mm STRUCTURAL @MINIIS 0.4 | Generic PLA @MINIIS
+STATUS:  OK | layers=110 | time=31m 7s (L1=1m 41s) | filament=6.77g (2.27m, $0.17) | 1819ms
+BED:     180x180x180 mm | footprint=44.6 x 45.3 x 22.0 mm | L1_area=1533.2 mm²
+PATHS:   ext_perim=17.7% | perim=17.2% | infill=60.6% | overhang=0.0% | bridge=4.5% | support=0.0%
+ALERTS:  worst_bridge=L21 (Z=4.20mm, 2444.5mm, max_span=39.6mm) | seams=180 | flow_p99=10.8mm³/s (peak=15.0)
+```
+
+```text
+LAYER:  1/110 | Z=0.20 mm | height=0.20 mm | area=1533.2 mm² | seams=4
+PATHS:  ext=229.0mm | perim=221.6mm | overhang=0.0mm | bridge=0.0mm | support=0.0mm | travel=278.5mm
 ```
 
 ## CLI Usage
@@ -90,6 +162,7 @@ slice-mcp mcp
 ## Documentation
 
 - [`SPEC.md`](SPEC.md) — Full technical specification, v0.2/v0.3 roadmap (OrcaSlicer/Bambu Studio, Printables/MakerWorld `.3mf` export, multi-file plating), and Gherkin verification scenarios.
+- [`AGENTS.md`](AGENTS.md) — Architecture overview and contributor/agent verification checklist.
 
 ## License
 

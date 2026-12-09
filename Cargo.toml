@@ -8,7 +8,7 @@ readme = "README.md"
 repository = "https://github.com/JamesRamone/slice-mcp"
 keywords = ["prusaslicer", "orcaslicer", "gcode", "mcp", "3d-printing"]
 categories = ["command-line-utilities", "development-tools", "graphics"]
-exclude = ["evals/", ".github/"]
+exclude = ["assets/", "evals/", ".github/"]
 
 [dependencies]
 crc32fast = "1"
